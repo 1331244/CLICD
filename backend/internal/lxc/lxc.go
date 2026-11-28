@@ -2246,7 +2246,7 @@ func (m *Manager) StartContainer(id int) error {
 		config.UpdateContainerStatus(id, "stopped")
 		return fmt.Errorf("failed to start container: %v, output: %s, lxc log: %s, console: %s", err, string(output), tailFile(logFile, 80), tailFile(consoleLog, 80))
 	}
-	if err := m.waitForLXCStartup(lxcName, logFile, consoleLog, c.SystemHostname); err != nil {
+	if err := m.waitForLXCStartup(lxcName, logFile, consoleLog, c.SystemHostname, c.VCPU); err != nil {
 		config.UpdateContainerStatus(id, "stopped")
 		return err
 	}
@@ -2331,8 +2331,9 @@ func (m *Manager) startLXCContainerDaemon(lxcName, systemHostname string) (strin
 	return logFile, consoleLog, output, err
 }
 
-func (m *Manager) waitForLXCStartup(lxcName, logFile, consoleLog, systemHostname string) error {
+func (m *Manager) waitForLXCStartup(lxcName, logFile, consoleLog, systemHostname string, vcpu float64) error {
 	runningChecks := 0
+	cpuSetApplied := false
 	lastStatus := "unknown"
 	for retry := 0; retry < 10; retry++ {
 		time.Sleep(1 * time.Second)
@@ -2344,6 +2345,13 @@ func (m *Manager) waitForLXCStartup(lxcName, logFile, consoleLog, systemHostname
 		lastStatus = status
 		if status == "running" {
 			runningChecks++
+			if !cpuSetApplied {
+				err := m.applyRunningCPUSet(lxcName, vcpu)
+				cpuSetApplied = err == nil
+				if err != nil && runningChecks >= 3 {
+					fmt.Fprintf(os.Stderr, "Warning: failed to apply CPU set for %s: %v\n", lxcName, err)
+				}
+			}
 			if runningChecks >= 3 {
 				if systemHostname != "" {
 					ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -2393,6 +2401,10 @@ func (m *Manager) ApplyContainerLimits(c *config.Container) error {
 	}
 	if c.Status != "running" {
 		return nil
+	}
+
+	if err := m.applyRunningCPUSet(lxcName, c.VCPU); err != nil {
+		return err
 	}
 
 	// CPU: write cpu.max
@@ -3869,7 +3881,7 @@ func (m *Manager) ReinstallContainer(id int, templateID string, authConfig ...Co
 		config.SaveConfig()
 		return fmt.Errorf("reinstalled but failed to start: %v, output: %s, lxc log: %s, console: %s", err, string(output), tailFile(logFile, 80), tailFile(consoleLog, 80))
 	}
-	if err := m.waitForLXCStartup(lxcName, logFile, consoleLog, c.SystemHostname); err != nil {
+	if err := m.waitForLXCStartup(lxcName, logFile, consoleLog, c.SystemHostname, c.VCPU); err != nil {
 		c.Status = "stopped"
 		config.SaveConfig()
 		return fmt.Errorf("reinstalled but container did not stay running: %v", err)

@@ -60,6 +60,9 @@ func main() {
 	if isServerMode || (!isTerminal && !isCliMode) {
 		installShutdownStateCapture()
 
+		manager := lxc.NewManager()
+		manager.ReconcileRunningCPUSets()
+
 		// Restore persisted state
 		api.ConfigureTaskQueue(cfg.TaskConcurrency)
 		api.RestoreTasks()
@@ -73,7 +76,6 @@ func main() {
 		lxc.EnsureAllAssignedPublicIPv4s()
 
 		// Start expiry scanners (stops expired/over-traffic workloads every 30s)
-		manager := lxc.NewManager()
 		kvmManager := kvm.NewManager()
 		manager.StartExpiryScanner()
 		kvmManager.StartExpiryScanner()

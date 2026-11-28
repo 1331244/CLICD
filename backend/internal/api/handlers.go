@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -514,16 +515,23 @@ func updateResourceLimit(w http.ResponseWriter, r *http.Request, id int) {
 		}
 	}
 
+	previous := *c
 	c.VCPU = nextVCPU
 	c.RAMMB = nextRAMMB
 	applyNetworkLimitPatch(c, req.BWMbps, req.NetworkDownMbps, req.NetworkUpMbps)
 	applyIOLimitPatch(c, req.IOMBps, req.IOReadMBps, req.IOWriteMBps)
 	config.NormalizeContainerResourceAliases(c)
-	config.SaveConfig()
+	if err := config.SaveConfig(); err != nil {
+		*c = previous
+		jsonResponse(w, http.StatusInternalServerError, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
 
 	// Re-apply persisted/runtime limits. LXC also uses this path to migrate
 	// old managed config lines such as lxc.prlimit.nproc.
 	if err := applyLimitsByRuntime(c); err != nil {
+		*c = previous
+		err = errors.Join(err, config.SaveConfig(), applyLimitsByRuntime(c))
 		jsonResponse(w, http.StatusInternalServerError, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
