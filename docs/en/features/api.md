@@ -272,6 +272,7 @@ print(resp.json())
 | POST | `/api/v1/routing/ipv4-scan` | Scan a public IPv4 segment |
 | GET | `/api/v1/ipv6/status` | IPv6 status |
 | GET | `/api/v1/tasks` | Task queue |
+| GET | `/api/v1/tasks/{task_id}` | Read one task with `task:read` scope and access to its instance |
 | DELETE | `/api/v1/tasks/{task_id}` | Delete a task |
 
 ### Containers
@@ -481,6 +482,10 @@ The samples below are grouped by endpoint path. Resource numbers, task IDs, cont
   "GET /api/v1/tasks": {
     "success": true,
     "data": []
+  },
+  "GET /api/v1/tasks/{task_id}": {
+    "success": true,
+    "data": { "id": "task-42", "type": "start", "status": "done" }
   },
   "DELETE /api/v1/tasks/{task_id}": {
     "success": true,

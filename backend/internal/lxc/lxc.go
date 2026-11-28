@@ -1984,12 +1984,23 @@ func parseSubIDRange(path, user string) (int, error) {
 		if len(fields) != 3 || fields[0] != user {
 			continue
 		}
-		start, startErr := strconv.ParseUint(fields[1], 10, 32)
+		// start is returned as int, so parse it directly: that avoids a
+		// narrowing conversion while still rejecting values int cannot hold
+		// on 32-bit hosts. count only participates in bounds checks.
+		start, startErr := strconv.Atoi(fields[1])
 		count, countErr := strconv.ParseUint(fields[2], 10, 32)
-		maxInt := uint64(^uint(0) >> 1)
-		if startErr == nil && countErr == nil && count >= 65536 && start <= maxInt && start+count <= uint64(1)<<32 {
-			return int(start), nil
+		if startErr != nil || countErr != nil || start < 0 || count < 65536 {
+			continue
 		}
+		// Keep the range inside the 32-bit ID space; int64 arithmetic cannot
+		// overflow here because both values are below 2^32.
+		if int64(start) > (1<<32)-1 {
+			continue
+		}
+		if int64(start)+int64(count) > 1<<32 {
+			continue
+		}
+		return start, nil
 	}
 	return 0, fmt.Errorf("%s must contain a %s subordinate id range with at least 65536 ids", path, user)
 }
@@ -2244,7 +2255,7 @@ func (m *Manager) StartContainer(id int) error {
 	logFile, consoleLog, output, err := m.startLXCContainerDaemon(lxcName, c.SystemHostname)
 	if err != nil {
 		config.UpdateContainerStatus(id, "stopped")
-		return fmt.Errorf("failed to start container: %v, output: %s, lxc log: %s, console: %s", err, string(output), tailFile(logFile, 80), tailFile(consoleLog, 80))
+		return lxcStartupError(fmt.Sprintf("failed to start container: %v, output: %s", err, output), logFile, consoleLog)
 	}
 	if err := m.waitForLXCStartup(lxcName, logFile, consoleLog, c.SystemHostname, c.VCPU); err != nil {
 		config.UpdateContainerStatus(id, "stopped")
@@ -2322,6 +2333,11 @@ func (m *Manager) startLXCContainerDaemon(lxcName, systemHostname string) (strin
 			break
 		}
 	}
+	if limit, err := ensureInotifyInstances(inotifyInstancesPath); err != nil {
+		fmt.Printf("Warning: could not ensure host %s >= %d before starting %s: %v\n", InotifyInstancesKey, MinInotifyInstances, lxcName, err)
+	} else if limit < MinInotifyInstances {
+		fmt.Printf("Raised host %s from %d to %d before starting %s\n", InotifyInstancesKey, limit, MinInotifyInstances, lxcName)
+	}
 	logFile := filepath.Join(os.TempDir(), "clicd-"+lxcName+"-start.log")
 	consoleLog := filepath.Join(os.TempDir(), "clicd-"+lxcName+"-console.log")
 	os.Remove(logFile)
@@ -2368,7 +2384,15 @@ func (m *Manager) waitForLXCStartup(lxcName, logFile, consoleLog, systemHostname
 			break
 		}
 	}
-	return fmt.Errorf("container exited immediately after start (status: %s), lxc log: %s, console: %s", lastStatus, tailFile(logFile, 80), tailFile(consoleLog, 80))
+	return lxcStartupError(fmt.Sprintf("container exited immediately after start (status: %s)", lastStatus), logFile, consoleLog)
+}
+
+func lxcStartupError(message, logFile, consoleLog string) error {
+	console := tailFile(consoleLog, 80)
+	if hint := inotifyStartupHint(console); hint != "" {
+		message += ". " + hint
+	}
+	return fmt.Errorf("%s, lxc log: %s, console: %s", message, tailFile(logFile, 80), console)
 }
 
 // applyBandwidthLimit applies tc-based bandwidth limit on container's veth interface
@@ -3879,7 +3903,7 @@ func (m *Manager) ReinstallContainer(id int, templateID string, authConfig ...Co
 		fmt.Printf("Warning: failed to start container after reinstall: %v\n", err)
 		c.Status = "stopped"
 		config.SaveConfig()
-		return fmt.Errorf("reinstalled but failed to start: %v, output: %s, lxc log: %s, console: %s", err, string(output), tailFile(logFile, 80), tailFile(consoleLog, 80))
+		return lxcStartupError(fmt.Sprintf("reinstalled but failed to start: %v, output: %s", err, output), logFile, consoleLog)
 	}
 	if err := m.waitForLXCStartup(lxcName, logFile, consoleLog, c.SystemHostname, c.VCPU); err != nil {
 		c.Status = "stopped"

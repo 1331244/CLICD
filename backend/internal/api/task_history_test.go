@@ -231,6 +231,47 @@ func TestTaskHistoryAndMetricsAcrossProcessRestart(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &scoped); err != nil || len(scoped.Data) < 6 || strings.Contains(response.Body.String(), `"payload"`) {
 		t.Fatalf("administrator history is incomplete or exposed operation payload: %s", response.Body.String())
 	}
+	// The versioned detail endpoint must enforce the same historical
+	// ownership as the list, while keeping credentials out of its response.
+	const taskKey = "clicd_sk_task_detail_test"
+	config.AppConfig.ApiKeys = []config.ApiKeyConfig{{ID: "task-detail-test", KeyHash: legacyHashKey(taskKey)}}
+	q.tasks[ids["done"]].Config.SSHPassword = "task-test-password"
+	q.tasks[ids["done"]].Config.SSHPublicKey = "task-test-public-key"
+	for _, tc := range []struct {
+		name   string
+		id     string
+		scopes []string
+		uuids  []string
+		want   int
+	}{
+		{"replacement owner", ids["done"], []string{"task:read"}, []string{"replacement-owner"}, http.StatusNotFound},
+		{"missing scope", ids["done"], []string{"container:read"}, nil, http.StatusForbidden},
+		{"authorized owner", ids["done"], []string{"task:read"}, []string{"original-owner"}, http.StatusOK},
+		{"missing task", "task-unknown", []string{"task:read"}, nil, http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := &config.AppConfig.ApiKeys[0]
+			key.Scopes, key.ContainerUUIDs = tc.scopes, tc.uuids
+			request := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/"+tc.id, nil)
+			request.Header.Set("X-API-Key", taskKey)
+			response := httptest.NewRecorder()
+			AuthMiddleware(HandleTask)(response, request)
+			if response.Code != tc.want {
+				t.Fatalf("task detail status=%d want=%d: %s", response.Code, tc.want, response.Body.String())
+			}
+			if tc.want == http.StatusOK {
+				var body struct{ Data Task }
+				if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || body.Data.ID != tc.id || body.Data.Status != "done" || len(body.Data.Logs) == 0 || !strings.Contains(string(body.Data.Result), "backup-example") {
+					t.Fatalf("task detail is incomplete: %s", response.Body.String())
+				}
+				for _, private := range []string{"payload", "ssh_password", "ssh_public_key"} {
+					if strings.Contains(response.Body.String(), fmt.Sprintf("%q", private)) {
+						t.Fatalf("task detail exposed private field %q", private)
+					}
+				}
+			}
+		})
+	}
 	beforeCalls := calls
 	q.runOperationTask(q.takeNextTask(false))
 	if calls != beforeCalls || q.tasks[newID].Status != "failed" || !strings.Contains(q.tasks[newID].Error, "identity changed") {

@@ -272,6 +272,7 @@ print(resp.json())
 | POST | `/api/v1/routing/ipv4-scan` | 扫描公网 IPv4 段 |
 | GET | `/api/v1/ipv6/status` | IPv6 状态 |
 | GET | `/api/v1/tasks` | 任务队列 |
+| GET | `/api/v1/tasks/{task_id}` | 查询单个任务，需要 `task:read` 权限及对应实例的访问权限 |
 | DELETE | `/api/v1/tasks/{task_id}` | 删除任务 |
 
 ### 容器
@@ -481,6 +482,10 @@ print(resp.json())
   "GET /api/v1/tasks": {
     "success": true,
     "data": []
+  },
+  "GET /api/v1/tasks/{task_id}": {
+    "success": true,
+    "data": { "id": "task-42", "type": "start", "status": "done" }
   },
   "DELETE /api/v1/tasks/{task_id}": {
     "success": true,

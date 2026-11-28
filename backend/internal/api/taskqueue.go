@@ -755,13 +755,7 @@ func (q *TaskQueue) GetTasks() []*Task {
 	result := make([]*Task, 0, len(q.tasks))
 	// Collect all task IDs, sort by creation time (extracted from ID number)
 	for _, t := range q.tasks {
-		copyTask := *t
-		copyTask.Logs = append([]TaskEvent(nil), t.Logs...)
-		copyTask.Result = append(json.RawMessage(nil), t.Result...)
-		if t.Status == "running" && !taskTime(t.StartedAt).IsZero() {
-			copyTask.DurationMS = max(0, time.Since(taskTime(t.StartedAt)).Milliseconds())
-		}
-		result = append(result, &copyTask)
+		result = append(result, snapshotTask(t))
 	}
 	// Stable sort by ID number (task-N where N is sequential)
 	for i := 0; i < len(result); i++ {
@@ -772,6 +766,17 @@ func (q *TaskQueue) GetTasks() []*Task {
 		}
 	}
 	return result
+}
+
+// snapshotTask copies a task while its queue lock is held.
+func snapshotTask(task *Task) *Task {
+	snapshot := *task
+	snapshot.Logs = append([]TaskEvent(nil), task.Logs...)
+	snapshot.Result = append(json.RawMessage(nil), task.Result...)
+	if start := taskTime(task.StartedAt); task.Status == "running" && !start.IsZero() {
+		snapshot.DurationMS = max(0, time.Since(start).Milliseconds())
+	}
+	return &snapshot
 }
 
 // HandleSingleTaskAction creates a task for a single container action
@@ -1108,6 +1113,31 @@ func HandleBatchAction(w http.ResponseWriter, r *http.Request) {
 		ids = globalQueue.EnqueueBatchWithAudit(taskType, req.Containers, req.TemplateID, requestActor(r), clientIP(r), r.UserAgent())
 	}
 	jsonResponse(w, http.StatusAccepted, APIResponse{Success: true, Data: ids})
+}
+
+// HandleTask reads a versioned task detail or delegates to the existing delete handler.
+func HandleTask(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		HandleTaskDelete(w, r)
+		return
+	}
+	if !requireScope(w, r, "task:read") {
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
+	globalQueue.mu.Lock()
+	var task *Task
+	if stored := globalQueue.tasks[id]; stored != nil {
+		task = snapshotTask(stored)
+	}
+	globalQueue.mu.Unlock()
+	if task == nil || !isHistoricalTaskAllowed(r, task) {
+		jsonResponse(w, http.StatusNotFound, APIResponse{Success: false, Message: "Task not found"})
+		return
+	}
+	task.Config.SSHPassword = ""
+	task.Config.SSHPublicKey = ""
+	jsonResponse(w, http.StatusOK, APIResponse{Success: true, Data: task})
 }
 
 // HandleTaskDelete deletes a specific task by ID
