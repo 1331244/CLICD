@@ -311,6 +311,13 @@ func handleRoutingPoolsUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var previousIPv6Prefixes []config.PublicIPv6Prefix
+	if req.IPv6Prefixes != nil {
+		lxc.IPv6AllocationMu.Lock()
+		defer lxc.IPv6AllocationMu.Unlock()
+		previousIPv6Prefixes = config.AppConfig.PublicIPv6Prefixes
+	}
+
 	if req.NAT4PortRange != nil {
 		start, end, err := config.NormalizeNATPortRange(req.NAT4PortRange.Start, req.NAT4PortRange.End)
 		if err != nil {
@@ -365,6 +372,9 @@ func handleRoutingPoolsUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		parsedPrefixes := make([]netip.Prefix, 0, len(normalized))
 		for _, item := range normalized {
+			if item.Reserved {
+				continue
+			}
 			prefix, err := netip.ParsePrefix(item.Prefix)
 			if err == nil {
 				parsedPrefixes = append(parsedPrefixes, prefix)
@@ -400,6 +410,9 @@ func handleRoutingPoolsUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := config.SaveConfig(); err != nil {
+		if req.IPv6Prefixes != nil {
+			config.AppConfig.PublicIPv6Prefixes = previousIPv6Prefixes
+		}
 		jsonResponse(w, http.StatusInternalServerError, APIResponse{Success: false, Message: "Failed to save configuration"})
 		return
 	}
@@ -412,6 +425,9 @@ func totalIPv6Capacity(prefixes []lxc.IPv6PrefixInfo) string {
 	}
 	var total uint64
 	for _, prefix := range prefixes {
+		if prefix.Reserved {
+			continue
+		}
 		capacity := lxc.IPv6PrefixCapacity(prefix.PrefixLen)
 		if capacity == "large" {
 			return "large"

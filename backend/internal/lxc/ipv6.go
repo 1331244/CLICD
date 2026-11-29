@@ -22,6 +22,9 @@ import (
 const ipv6GatewayLinkLocal = "fe80::1"
 const MaxPublicIPAssignments = 64
 
+// IPv6AllocationMu serializes LXC address selection and publication with pool edits.
+var IPv6AllocationMu sync.Mutex
+
 type IPv6PrefixInfo struct {
 	Interface string `json:"interface"`
 	Address   string `json:"address"`
@@ -30,6 +33,7 @@ type IPv6PrefixInfo struct {
 	Gateway   string `json:"gateway"`
 	IsTunnel  bool   `json:"is_tunnel"`
 	Source    string `json:"source"`
+	Reserved  bool   `json:"reserved,omitempty"`
 }
 
 type PublicIPInfo struct {
@@ -70,8 +74,14 @@ func (m *Manager) DetectIPv6Status() IPv6Status {
 		status.Reason = "host has an IPv6 prefix, but outbound IPv6 connectivity test failed"
 		return status
 	}
-	status.Available = true
-	status.Reason = "usable public IPv6 prefix detected"
+	for _, prefix := range prefixes {
+		if !prefix.Reserved {
+			status.Available = true
+			status.Reason = "usable public IPv6 prefix detected"
+			return status
+		}
+	}
+	status.Reason = "all configured IPv6 addresses are reserved"
 	return status
 }
 
@@ -91,6 +101,7 @@ func ConfiguredPublicIPv6Prefixes() []IPv6PrefixInfo {
 		return nil
 	}
 	detected := detectPublicIPv6Prefixes(detectIPv6DefaultRoutes())
+	hostAddresses := hostIPv6Addresses()
 	defaultIface := ""
 	defaultGateway := ""
 	for _, item := range detected {
@@ -121,7 +132,7 @@ func ConfiguredPublicIPv6Prefixes() []IPv6PrefixInfo {
 			gateway = defaultGateway
 		}
 		addr := strings.TrimSpace(item.Address)
-		if addr == "" {
+		if addr == "" || prefix.Bits() == 128 {
 			addr = prefix.Addr().String()
 		}
 		result = append(result, IPv6PrefixInfo{
@@ -132,12 +143,27 @@ func ConfiguredPublicIPv6Prefixes() []IPv6PrefixInfo {
 			Gateway:   gateway,
 			IsTunnel:  isTunnelLikeInterface(iface),
 			Source:    "manual",
+			Reserved:  prefix.Bits() == 128 && (item.Reserved || hostAddresses[prefix.Addr()]),
 		})
 	}
 	sort.SliceStable(result, func(i, j int) bool {
 		return result[i].Prefix < result[j].Prefix
 	})
 	return result
+}
+
+func hostIPv6Addresses() map[netip.Addr]bool {
+	addresses := make(map[netip.Addr]bool)
+	interfaces, err := net.InterfaceAddrs()
+	if err != nil {
+		return addresses
+	}
+	for _, iface := range interfaces {
+		if prefix, err := netip.ParsePrefix(iface.String()); err == nil && prefix.Addr().Is6() {
+			addresses[prefix.Addr()] = true
+		}
+	}
+	return addresses
 }
 
 func DetectPublicIPv4() PublicIPInfo {
@@ -550,8 +576,11 @@ func NormalizePublicIPv6Prefixes(items []config.PublicIPv6Prefix) ([]config.Publ
 		if err != nil || !prefix.Addr().Is6() {
 			return nil, fmt.Errorf("invalid IPv6 prefix: %s", raw)
 		}
-		if prefix.Bits() > 120 {
+		if prefix.Bits() > 120 && prefix.Bits() != 128 {
 			return nil, fmt.Errorf("IPv6 prefix %s is too small for allocation", prefix.String())
+		}
+		if item.Reserved && prefix.Bits() != 128 {
+			return nil, fmt.Errorf("only a single IPv6 address can be reserved: %s", prefix.String())
 		}
 		if !isPublicIPv6(prefix.Addr()) {
 			return nil, fmt.Errorf("IPv6 prefix %s is not public", prefix.String())
@@ -578,6 +607,7 @@ func NormalizePublicIPv6Prefixes(items []config.PublicIPv6Prefix) ([]config.Publ
 			PrefixLen: prefix.Bits(),
 			Interface: iface,
 			Gateway:   gateway,
+			Reserved:  item.Reserved,
 		})
 	}
 	sort.SliceStable(result, func(i, j int) bool {
@@ -1421,96 +1451,119 @@ func (m *Manager) allocateIPv6AssignmentsForContainer(id int, requested []string
 	if !status.Available {
 		return nil, fmt.Errorf("public IPv6 allocation is unavailable: %s", status.Reason)
 	}
-	prefixes := make([]struct {
-		info   IPv6PrefixInfo
+	return selectIPv6Assignments(id, requested, count, auto, status.Prefixes, hostIPv6Addresses(), config.AppConfig.Containers)
+}
+
+func selectIPv6Assignments(id int, requested []string, count int, auto bool, configured []IPv6PrefixInfo, hostAddresses map[netip.Addr]bool, containers []config.Container) ([]config.IPv6Assignment, error) {
+	type allocationPrefix struct {
 		prefix netip.Prefix
-	}, 0, len(status.Prefixes))
-	for _, prefixInfo := range status.Prefixes {
-		prefix, err := netip.ParsePrefix(prefixInfo.Prefix)
-		if err != nil {
+		info   IPv6PrefixInfo
+	}
+	prefixes := make([]allocationPrefix, 0, len(configured))
+	reserved := make(map[netip.Addr]bool, len(configured))
+	for _, info := range configured {
+		prefix, err := netip.ParsePrefix(info.Prefix)
+		if err != nil || !prefix.Addr().Is6() {
 			continue
 		}
-		prefixes = append(prefixes, struct {
-			info   IPv6PrefixInfo
-			prefix netip.Prefix
-		}{info: prefixInfo, prefix: prefix})
+		prefixes = append(prefixes, allocationPrefix{prefix.Masked(), info})
+		if prefix.Bits() == 128 {
+			if info.Reserved {
+				reserved[prefix.Addr()] = true
+			}
+		} else if address, err := netip.ParseAddr(info.Address); err == nil {
+			reserved[address] = true
+		}
 	}
 	if len(prefixes) == 0 {
 		return nil, fmt.Errorf("public IPv6 allocation is unavailable: no valid IPv6 prefix")
 	}
 
-	used := map[string]bool{}
-	hostAddrs := map[string]bool{}
-	for _, p := range status.Prefixes {
-		hostAddrs[p.Address] = true
-	}
-	for _, c := range config.AppConfig.Containers {
-		if c.ID == id {
+	used := make(map[netip.Addr]bool)
+	for _, container := range containers {
+		if container.ID == id {
 			continue
 		}
-		if c.IPv6 != "" {
-			used[c.IPv6] = true
+		if address, err := netip.ParseAddr(container.IPv6); err == nil {
+			used[address] = true
 		}
-		for _, ip := range c.IPv6Addresses {
-			if ip.Address != "" {
-				used[ip.Address] = true
+		for _, assignment := range container.IPv6Addresses {
+			if address, err := netip.ParseAddr(assignment.Address); err == nil {
+				used[address] = true
 			}
 		}
 	}
 
-	result := []config.IPv6Assignment{}
-	selected := map[string]bool{}
+	result := make([]config.IPv6Assignment, 0, count)
+	selected := make(map[netip.Addr]bool)
+	add := func(address netip.Addr, item allocationPrefix) {
+		selected[address] = true
+		used[address] = true
+		result = append(result, config.IPv6Assignment{Address: address.String(), PrefixLen: item.prefix.Bits(), Interface: item.info.Interface})
+	}
 	for _, raw := range requested {
 		raw = strings.TrimSpace(raw)
-		if raw == "" || selected[raw] {
+		if raw == "" {
 			continue
 		}
-		addr, err := netip.ParseAddr(raw)
-		if err != nil || !addr.Is6() {
+		address, err := netip.ParseAddr(raw)
+		if err != nil || !address.Is6() || address.Zone() != "" {
 			return nil, fmt.Errorf("requested IPv6 %s is not valid", raw)
 		}
-		matchIndex := -1
+		if selected[address] {
+			continue
+		}
+		match := -1
 		for i, item := range prefixes {
-			if item.prefix.Contains(addr) {
-				matchIndex = i
-				break
+			if item.prefix.Contains(address) && (match < 0 || item.prefix.Bits() == 128) {
+				match = i
 			}
 		}
-		if matchIndex < 0 {
+		if match < 0 {
 			return nil, fmt.Errorf("requested IPv6 %s is not in the configured IPv6 prefixes", raw)
 		}
-		if hostAddrs[raw] {
-			return nil, fmt.Errorf("requested IPv6 %s is used by host", raw)
+		if reserved[address] || hostAddresses[address] {
+			return nil, fmt.Errorf("requested IPv6 %s is reserved or used by host", raw)
 		}
-		if used[raw] {
+		if used[address] {
 			return nil, fmt.Errorf("requested IPv6 %s is already assigned", raw)
 		}
-		selected[raw] = true
-		used[raw] = true
-		result = append(result, config.IPv6Assignment{Address: raw, PrefixLen: prefixes[matchIndex].prefix.Bits(), Interface: prefixes[matchIndex].info.Interface})
+		add(address, prefixes[match])
 	}
-
 	if len(result) >= count || !auto {
 		return result, nil
 	}
 
 	for _, item := range prefixes {
+		if item.prefix.Bits() != 128 {
+			continue
+		}
+		address := item.prefix.Addr()
+		if !used[address] && !reserved[address] && !hostAddresses[address] {
+			add(address, item)
+			if len(result) == count {
+				return result, nil
+			}
+		}
+	}
+	for _, item := range prefixes {
+		if item.prefix.Bits() == 128 {
+			continue
+		}
 		for offset := uint64(0x1000 + id); offset < 0x100000; offset++ {
-			addr, err := ipv6Add(item.prefix.Masked().Addr(), offset)
-			if err != nil || !item.prefix.Contains(addr) {
+			address, err := ipv6Add(item.prefix.Addr(), offset)
+			if err != nil || !item.prefix.Contains(address) {
 				break
 			}
-			candidate := addr.String()
-			if !used[candidate] && !hostAddrs[candidate] {
-				used[candidate] = true
-				result = append(result, config.IPv6Assignment{Address: candidate, PrefixLen: item.prefix.Bits(), Interface: item.info.Interface})
-				if len(result) >= count {
+			if !used[address] && !reserved[address] && !hostAddresses[address] {
+				add(address, item)
+				if len(result) == count {
 					return result, nil
 				}
 			}
 		}
 	}
-	return nil, fmt.Errorf("no free IPv6 address in configured prefixes")
+	return nil, fmt.Errorf("not enough free IPv6 addresses in configured pool: requested %d, available %d", count, len(result))
 }
 
 func ipv6Add(base netip.Addr, offset uint64) (netip.Addr, error) {
@@ -1567,6 +1620,8 @@ func shellQuotedIPv6List(values []string) string {
 }
 
 func (m *Manager) AssignIPv6(id int) (*config.Container, error) {
+	IPv6AllocationMu.Lock()
+	defer IPv6AllocationMu.Unlock()
 	c := config.FindContainer(id)
 	if c == nil {
 		return nil, fmt.Errorf("container not found: %d", id)
@@ -1576,9 +1631,14 @@ func (m *Manager) AssignIPv6(id int) (*config.Container, error) {
 		if err != nil {
 			return nil, err
 		}
+		previous := *c
+		previous.IPv6Addresses = append([]config.IPv6Assignment(nil), c.IPv6Addresses...)
 		c.IPv6Addresses = append(c.IPv6Addresses, assignments...)
 		c.NormalizeNetworkAssignments()
-		config.SaveConfig()
+		if err := config.SaveConfig(); err != nil {
+			*c = previous
+			return nil, fmt.Errorf("save IPv6 assignments: %w", err)
+		}
 	}
 	if err := m.applyIPv6Config(c.LxcName(), lxcIPv6AddressStrings(c)...); err != nil {
 		return nil, err
@@ -1596,6 +1656,8 @@ func (m *Manager) AssignIPv6(id int) (*config.Container, error) {
 }
 
 func (m *Manager) UpdateIPv6Assignments(id int, requested []string, count int, auto bool) (*config.Container, error) {
+	IPv6AllocationMu.Lock()
+	defer IPv6AllocationMu.Unlock()
 	c := config.FindContainer(id)
 	if c == nil {
 		return nil, fmt.Errorf("container not found: %d", id)
@@ -1615,6 +1677,25 @@ func (m *Manager) UpdateIPv6Assignments(id int, requested []string, count int, a
 		assignments = allocated
 	}
 
+	next := *c
+	next.IPv6 = ""
+	next.IPv6PrefixLen = 0
+	next.IPv6Interface = ""
+	next.IPv6Addresses = assignments
+	next.NormalizeNetworkAssignments()
+	if err := m.applyIPv6Config(c.LxcName(), lxcIPv6AddressStrings(&next)...); err != nil {
+		return nil, err
+	}
+	previous := *c
+	*c = next
+	if err := config.SaveConfig(); err != nil {
+		*c = previous
+		if restoreErr := m.applyIPv6Config(c.LxcName(), lxcIPv6AddressStrings(c)...); restoreErr != nil {
+			return nil, fmt.Errorf("save IPv6 assignments: %w (restore guest config: %v)", err, restoreErr)
+		}
+		return nil, fmt.Errorf("save IPv6 assignments: %w", err)
+	}
+
 	for _, assignment := range oldAssignments {
 		uplink := assignment.Interface
 		if uplink == "" {
@@ -1627,16 +1708,6 @@ func (m *Manager) UpdateIPv6Assignments(id int, requested []string, count int, a
 		oldAssignments = append(oldAssignments, config.IPv6Assignment{Address: oldPrimary, PrefixLen: oldPrimaryPrefixLen, Interface: oldPrimaryInterface})
 	}
 
-	c.IPv6 = ""
-	c.IPv6PrefixLen = 0
-	c.IPv6Interface = ""
-	c.IPv6Addresses = assignments
-	c.NormalizeNetworkAssignments()
-	config.SaveConfig()
-
-	if err := m.applyIPv6Config(c.LxcName(), lxcIPv6AddressStrings(c)...); err != nil {
-		return nil, err
-	}
 	rootfsPath := filepath.Join(m.LxcPath, c.LxcName(), "rootfs")
 	if _, err := os.Stat(rootfsPath); err == nil {
 		if !hasLXCIPv6(c) {

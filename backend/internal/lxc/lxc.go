@@ -696,7 +696,11 @@ func (m *Manager) CreateContainer(cfg ContainerConfig) error {
 	}
 
 	ipv6Assignments := []config.IPv6Assignment{}
+	unlockIPv6Allocation := func() {}
 	if cfg.AssignIPv6 || len(cfg.IPv6Addresses) > 0 {
+		IPv6AllocationMu.Lock()
+		unlockIPv6Allocation = sync.OnceFunc(IPv6AllocationMu.Unlock)
+		defer unlockIPv6Allocation()
 		assigned, err := m.allocateIPv6AssignmentsForContainer(id, cfg.IPv6Addresses, cfg.IPv6Count, true)
 		if err != nil {
 			_ = m.cleanupContainerStorage(lxcName)
@@ -795,7 +799,7 @@ func (m *Manager) CreateContainer(cfg ContainerConfig) error {
 		}
 	}
 	cfg.ReportProgress("metadata", "保存容器配置")
-	if cfg.FixedPortAllocation {
+	if cfg.FixedPortAllocation || len(ipv6Assignments) > 0 {
 		if err := config.AddContainerPersisted(container); err != nil {
 			_ = m.cleanupContainerStorage(lxcName)
 			return err
@@ -803,6 +807,7 @@ func (m *Manager) CreateContainer(cfg ContainerConfig) error {
 	} else {
 		config.AddContainer(container)
 	}
+	unlockIPv6Allocation()
 
 	// Pre-configure network and SSH in the rootfs before first boot.
 	rootfsPath := filepath.Join(m.LxcPath, lxcName, "rootfs")

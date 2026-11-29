@@ -57,6 +57,7 @@ type PublicIPv6Prefix struct {
 	PrefixLen int    `json:"prefix_len"`
 	Interface string `json:"interface,omitempty"`
 	Gateway   string `json:"gateway,omitempty"`
+	Reserved  bool   `json:"reserved,omitempty"`
 }
 
 // SavedTask for persisting task queue across restarts

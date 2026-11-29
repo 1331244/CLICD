@@ -4,6 +4,7 @@ import { Input } from '../components/ui/input'
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '../components/ui/table'
 import { Card } from '../components/ui/card'
 import { Badge } from '../components/ui/badge'
+import { Checkbox } from '../components/ui/checkbox'
 import { Modal } from '../components/ui/modal'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Globe2, Network, Pencil, Plus, RefreshCw, Router, Save, Search, Server, Trash2, X } from 'lucide-react'
@@ -222,6 +223,7 @@ export default function Routing() {
           interface: (item.interface || defaultIPv6Interface).trim(),
           gateway: (item.gateway || '').trim(),
           prefix_len: Number(item.prefix_len || 0),
+          reserved: isFixedIPv6Address(item) && item.reserved === true,
         }))
         .filter((item) => item.prefix || item.address)
       if (items.some((item) => !item.interface)) {
@@ -308,7 +310,7 @@ export default function Routing() {
         />
         <CapacityCard title={text.publicIPv4} watermark="IPv4" remaining={routing?.ipv4.remaining || '0'} total={routing?.ipv4.total || '0'} used={routing?.ipv4.used || 0} label={formatPoolCount(publicIPv4s.length, language)} usedLabel={text.used} />
         <CapacityCard title={text.lanDHCP} watermark="LAN" remaining={String(routing?.lan_dhcp.used || 0)} total={routing?.lan_dhcp.total || 'DHCP'} used={routing?.lan_dhcp.used || 0} label={text.dhcpManagedByLAN} usedLabel={text.used} />
-        <CapacityCard title="IPv6" watermark="IPv6" remaining={formatCapacity(routing?.ipv6.remaining || '0', language)} total={formatCapacity(routing?.ipv6.total || '0', language)} used={routing?.ipv6.used || 0} label={formatDetectedPrefixCount(ipv6Prefixes.length, language)} usedLabel={text.used} />
+        <CapacityCard title="IPv6" watermark="IPv6" remaining={formatCapacity(routing?.ipv6.remaining || '0', language)} total={formatCapacity(routing?.ipv6.total || '0', language)} used={routing?.ipv6.used || 0} label={formatIPv6PoolCount(ipv6Prefixes, language)} usedLabel={text.used} />
       </div>
 
       <IPv6NATSettingsPanel onSaved={fetchData} />
@@ -468,37 +470,40 @@ export default function Routing() {
       )}
 
       <Panel
-        title={text.detectedIPv6Prefixes}
-        subtitle={formatPrefixCount(ipv6Prefixes.length, language)}
+        title={text.ipv6Pool}
         action={
           <Button variant="outline" size="sm" onClick={startEditIPv6} className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs">
             <Pencil className="h-3.5 w-3.5" />
-            {text.editPrefixes}
+            {text.editPool}
           </Button>
         }
       >
         {ipv6Prefixes.length === 0 ? (
-          <EmptyState text={text.noIPv6Prefixes} icon={<Router className="h-7 w-7" />} />
+          <EmptyState text={text.noIPv6Entries} icon={<Router className="h-7 w-7" />} />
         ) : (
           <div className="overflow-x-auto">
             <Table className="w-full min-w-[760px] text-sm">
               <TableHeader className="text-xs">
                 <TableRow>
-                  <TableHead className="px-4 py-3 text-left font-medium">{text.prefix}</TableHead>
+                  <TableHead className="px-4 py-3 text-left font-medium">{text.ipv6CIDR}</TableHead>
                   <TableHead className="px-4 py-3 text-left font-medium">{text.hostAddress}</TableHead>
                   <TableHead className="px-4 py-3 text-left font-medium">{text.interface}</TableHead>
                   <TableHead className="px-4 py-3 text-left font-medium">{text.gateway}</TableHead>
                   <TableHead className="px-4 py-3 text-left font-medium">{text.source}</TableHead>
+                  <TableHead className="px-4 py-3 text-left font-medium">{text.ipv6Allocation}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody >
                 {ipv6Prefixes.map((prefix) => (
                   <TableRow key={`${prefix.interface}-${prefix.prefix}`} >
                     <TableCell className="px-4 py-3 font-mono text-xs">{prefix.prefix || `${prefix.address}/${prefix.prefix_len}`}</TableCell>
-                    <TableCell className="px-4 py-3 font-mono text-xs">{prefix.address || '-'}</TableCell>
+                    <TableCell className="px-4 py-3 font-mono text-xs">{isFixedIPv6Address(prefix) ? '-' : prefix.address || '-'}</TableCell>
                     <TableCell className="px-4 py-3 font-mono text-xs">{prefix.interface || '-'}</TableCell>
                     <TableCell className="px-4 py-3 font-mono text-xs">{prefix.gateway || '-'}</TableCell>
                     <TableCell className="px-4 py-3 text-xs">{formatSource(prefix.source, language)}</TableCell>
+                    <TableCell className="px-4 py-3 text-xs">
+                      {prefix.reserved ? text.reservedIPv6 : isFixedIPv6Address(prefix) ? text.fixedIPv6 : '-'}
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -508,16 +513,18 @@ export default function Routing() {
       </Panel>
 
       {editingIPv6 && (
-        <RouteModal title={text.editIPv6Prefixes} onClose={() => setEditingIPv6(false)} wide>
+        <RouteModal title={text.editIPv6Pool} onClose={() => setEditingIPv6(false)} wide>
           <div className="space-y-3">
+            <p className="text-xs text-muted-foreground">{text.fixedIPv6Hint}</p>
             <div className="overflow-x-auto">
               <Table className="w-full min-w-[860px] text-sm">
                 <TableHeader className="text-xs">
                   <TableRow>
-                    <TableHead className="px-3 py-2 text-left font-medium">{text.prefix}</TableHead>
+                    <TableHead className="px-3 py-2 text-left font-medium">{text.ipv6CIDR}</TableHead>
                     <TableHead className="px-3 py-2 text-left font-medium">{text.hostAddress}</TableHead>
                     <TableHead className="px-3 py-2 text-left font-medium">{text.interface}</TableHead>
                     <TableHead className="px-3 py-2 text-left font-medium">{text.gateway}</TableHead>
+                    <TableHead className="px-3 py-2 text-left font-medium">{text.reserveIPv6}</TableHead>
                     <TableHead className="px-3 py-2 text-right font-medium">{text.action}</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -525,9 +532,22 @@ export default function Routing() {
                   {ipv6Draft.map((item, index) => (
                     <TableRow key={item._id}>
                       <TableCell className="px-3 py-2"><Input value={item.prefix || ''} onChange={(e) => updateIPv6Draft(index, { prefix: e.target.value })} placeholder="2001:db8:100::/64" className={smallInputClass} /></TableCell>
-                      <TableCell className="px-3 py-2"><Input value={item.address || ''} onChange={(e) => updateIPv6Draft(index, { address: e.target.value })} placeholder="2001:db8:100::1" className={smallInputClass} /></TableCell>
+                      <TableCell className="px-3 py-2">
+                        {isFixedIPv6Address(item) ? '-' : (
+                          <Input value={item.address || ''} onChange={(e) => updateIPv6Draft(index, { address: e.target.value })} placeholder="2001:db8:100::1" className={smallInputClass} />
+                        )}
+                      </TableCell>
                       <TableCell className="px-3 py-2"><Input value={item.interface || ''} onChange={(e) => updateIPv6Draft(index, { interface: e.target.value })} placeholder={defaultIPv6Interface} className={smallInputClass} /></TableCell>
                       <TableCell className="px-3 py-2"><Input value={item.gateway || ''} onChange={(e) => updateIPv6Draft(index, { gateway: e.target.value })} placeholder={text.gateway} className={smallInputClass} /></TableCell>
+                      <TableCell className="px-3 py-2">
+                        {isFixedIPv6Address(item) && (
+                          <Checkbox
+                            aria-label={`${text.reserveIPv6} ${item.prefix || item.address}`}
+                            checked={item.reserved === true}
+                            onCheckedChange={(checked) => updateIPv6Draft(index, { reserved: checked === true })}
+                          />
+                        )}
+                      </TableCell>
                       <TableCell className="px-3 py-2 text-right">
                         <Button variant="destructive" size="icon" onClick={() => setIPv6Draft((items) => items.filter((_, i) => i !== index))} className="h-8 w-8 inline-flex items-center justify-center">
                           <Trash2 className="h-4 w-4" />
@@ -535,14 +555,14 @@ export default function Routing() {
                       </TableCell>
                     </TableRow>
                   ))}
-                  {ipv6Draft.length === 0 && <EmptyRow colSpan={5} text={text.noIPv6Prefixes} />}
+                  {ipv6Draft.length === 0 && <EmptyRow colSpan={6} text={text.noIPv6Entries} />}
                 </TableBody>
               </Table>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <Button variant="outline" size="sm" onClick={addIPv6Row} className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs">
                 <Plus className="h-3.5 w-3.5" />
-                {text.addIPv6Prefix}
+                {text.addIPv6Entry}
               </Button>
               <div className="flex items-center gap-2">
                 <Button variant="outline" size="sm" onClick={() => setEditingIPv6(false)} disabled={savingIPv6} className="px-3 py-1.5 text-xs">
@@ -930,13 +950,18 @@ const routingText = {
     cancel: '取消',
     save: '保存',
     saving: '保存中...',
-    detectedIPv6Prefixes: '检测到的 IPv6 前缀',
-    editPrefixes: '编辑前缀',
-    editIPv6Prefixes: '编辑 IPv6 前缀',
-    addIPv6Prefix: '添加 IPv6 前缀',
-    noIPv6Prefixes: '暂无 IPv6 前缀',
+    ipv6Pool: '公网 IPv6 池',
+    editIPv6Pool: '编辑 IPv6 池',
+    addIPv6Entry: '添加 IPv6',
+    noIPv6Entries: '暂无 IPv6 地址或前缀',
     ipv6InterfaceRequired: 'IPv6 网卡不能为空',
-    saveIPv6PrefixesFailed: '保存 IPv6 前缀失败',
+    saveIPv6PrefixesFailed: '保存 IPv6 池失败',
+    ipv6CIDR: 'IPv6 / CIDR',
+    ipv6Allocation: '分配方式',
+    fixedIPv6: '固定地址',
+    reservedIPv6: '已保留',
+    reserveIPv6: '保留地址',
+    fixedIPv6Hint: '单个 IPv6 地址请填写为 /128。',
     prefix: '前缀',
     hostAddress: '宿主地址',
     source: '来源',
@@ -1005,13 +1030,18 @@ const routingText = {
     cancel: 'Cancel',
     save: 'Save',
     saving: 'Saving...',
-    detectedIPv6Prefixes: 'Detected IPv6 prefixes',
-    editPrefixes: 'Edit prefixes',
-    editIPv6Prefixes: 'Edit IPv6 prefixes',
-    addIPv6Prefix: 'Add IPv6 prefix',
-    noIPv6Prefixes: 'No IPv6 prefixes',
+    ipv6Pool: 'Public IPv6 pool',
+    editIPv6Pool: 'Edit IPv6 pool',
+    addIPv6Entry: 'Add IPv6',
+    noIPv6Entries: 'No IPv6 addresses or prefixes',
     ipv6InterfaceRequired: 'IPv6 interface is required',
-    saveIPv6PrefixesFailed: 'Save IPv6 prefixes failed',
+    saveIPv6PrefixesFailed: 'Save IPv6 pool failed',
+    ipv6CIDR: 'IPv6 / CIDR',
+    ipv6Allocation: 'Allocation',
+    fixedIPv6: 'Fixed address',
+    reservedIPv6: 'Reserved',
+    reserveIPv6: 'Reserve address',
+    fixedIPv6Hint: 'Use /128 to add a single IPv6 address.',
     prefix: 'Prefix',
     hostAddress: 'Host address',
     source: 'Source',
@@ -1050,18 +1080,23 @@ function formatIPv4PoolSubtitle(total: number, assigned: number, language: Langu
     : `池内 ${total} 个地址，已分配 ${assigned} 个`
 }
 
-function formatDetectedPrefixCount(count: number, language: Language) {
-  return language === 'en'
-    ? `${count} detected ${count === 1 ? 'prefix' : 'prefixes'}`
-    : `检测到 ${count} 个前缀`
+function formatIPv6PoolCount(entries: IPv6PrefixInfo[], language: Language) {
+  const fixedCount = entries.filter(isFixedIPv6Address).length
+  const prefixCount = entries.length - fixedCount
+  return [
+    fixedCount > 0 && (language === 'en' ? `${fixedCount} fixed ${fixedCount === 1 ? 'address' : 'addresses'}` : `${fixedCount} 个固定地址`),
+    (prefixCount > 0 || fixedCount === 0) && (language === 'en' ? `${prefixCount} ${prefixCount === 1 ? 'prefix' : 'prefixes'}` : `${prefixCount} 个前缀`),
+  ].filter(Boolean).join(' · ')
 }
 
 function formatNATRange(range: NAT4PortRange, language: Language) {
   return language === 'en' ? `range ${range.start}-${range.end}` : `范围 ${range.start}-${range.end}`
 }
 
-function formatPrefixCount(count: number, language: Language) {
-  return language === 'en' ? `${count} ${count === 1 ? 'prefix' : 'prefixes'}` : `${count} 个前缀`
+function isFixedIPv6Address(entry: IPv6PrefixInfo) {
+  const prefix = entry.prefix?.trim() || entry.address?.trim()
+  if (prefix?.includes('/')) return prefix.endsWith('/128')
+  return entry.prefix_len === 128
 }
 
 function formatMappingSubtitle(filtered: number, total: number, language: Language) {

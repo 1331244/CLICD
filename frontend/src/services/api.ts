@@ -259,6 +259,7 @@ export interface IPv6PrefixInfo {
   gateway: string
   is_tunnel?: boolean
   source?: string
+  reserved?: boolean
 }
 
 export interface IPv6Status {
